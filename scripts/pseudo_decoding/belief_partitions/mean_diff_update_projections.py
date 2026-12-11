@@ -20,10 +20,12 @@ then in both the axis and a test change.
 Hypotheses, as within-(session, feature) contrasts of chose-X cells signed to predict > 0, tested
 by sign flips per (session, feature):
 
-    conf_cor:  cor/Low - cor/High
-    conf_inc:  inc/Low - inc/High
-    pref_cor:  cor/Low - cor/High X
-    pref_inc:  inc/High Not X - inc/High X
+    conf_cor:         cor/Low - cor/High
+    conf_inc:         inc/Low - inc/High
+    pref_cor:         cor/Low - cor/High X
+    pref_inc:         inc/High Not X - inc/High X
+    pref_cor_not_x:   cor/Low - cor/High Not X
+    pref_inc_low:     inc/Low - inc/High X
 
 --frs_source white_noise replaces the firing rates with N(0, 1) of each session's real
 (trials x units x bins) shape, seeded by --noise_seed. The split depends only on --train_test_seed,
@@ -82,12 +84,15 @@ CONDITIONS = {
     "inc": (False, "inc"),
 }
 
-# contrasts as (axis, cell summed with +, cell summed with -), over chose-X test events
+# contrasts as (axis, cell summed with +, cell summed with -), over chose-X test events; the last
+# two were added later, after the others, so the others' sign-flip draws are as before
 CONTRASTS = {
     "conf_cor": ("conf", "cor/Low", "cor/High"),
     "conf_inc": ("conf", "inc/Low", "inc/High"),
     "pref_cor": ("pref", "cor/Low", "cor/High X"),
     "pref_inc": ("pref", "inc/High Not X", "inc/High X"),
+    "pref_cor_not_x": ("pref", "cor/Low", "cor/High Not X"),
+    "pref_inc_low": ("pref", "inc/Low", "inc/High X"),
 }
 
 

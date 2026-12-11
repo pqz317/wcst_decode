@@ -53,6 +53,14 @@ def plot_weights(args):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--individual_scales",
+        action="store_true",
+        help="give each region's cross decoding plot its own color scale, instead of one scale shared across regions",
+    )
+    cli_args = parser.parse_args()
+
     plt.rcParams.update({'font.size': 16})
 
     for decode_var in DECODE_VARS:
@@ -89,10 +97,17 @@ def main():
             # plt.close(fig_cross)
             # all_min = whole_min if regions is None else regions_min
             all_min = 0.5
-            all_max = whole_max if regions is None else regions_max
+            if cli_args.individual_scales:
+                # scale max to this region's own significant cross decoding accuracies
+                _, all_max = belief_partitions_io.compute_cross_time_min_max_for_regions(copy.deepcopy(args), regions=[regions], alpha=CROSS_ALPHA)
+                scale_suffix = "_individual_scale"
+            else:
+                all_max = whole_max if regions is None else regions_max
+                scale_suffix = ""
             fig_cross_no_diag, _ = visualization_utils.plot_combined_cross_accs_no_diag(args, alpha=CROSS_ALPHA, all_min=all_min, all_max=all_max)
-            fig_cross_no_diag.savefig(f"{output_dir}/{sub}_{regions}_{decode_var}_cross_time_no_diag_accs_alpha_{CROSS_ALPHA}.svg")
-            fig_cross_no_diag.savefig(f"{output_dir}/{sub}_{regions}_{decode_var}_cross_time_no_diag_accs_alpha_{CROSS_ALPHA}.png")
+            cross_name = f"{output_dir}/{sub}_{regions}_{decode_var}_cross_time_no_diag_accs_alpha_{CROSS_ALPHA}{scale_suffix}"
+            fig_cross_no_diag.savefig(f"{cross_name}.svg")
+            fig_cross_no_diag.savefig(f"{cross_name}.png")
             plt.close(fig_cross_no_diag)
 
 

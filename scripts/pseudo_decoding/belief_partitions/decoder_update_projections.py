@@ -34,6 +34,20 @@ across (session, feature, split) units of the unit's mean projection over its te
                                    trained on them. Under the pair split every not-X trial is an
                                    axis trial, so these two are left out.
 
+With --split_method chunk, the conf axis also gets the all-choice conditions split by prior
+confidence, added to the conditions after the ones above, which are unchanged:
+
+    cor / Low, cor / High, inc / Low, inc / High:  the trials of cor or inc, split by trial k's
+                                   partition, Low or High (High X and High Not X pooled). Whether
+                                   the largest belief is above threshold doesn't depend on X, so
+                                   the not-X trials split the same way.
+
+and, added to the stats after the four contrasts, which are unchanged, one-sided sign-flip tests of
+these conditions' within-(session, feature, split) contrasts, signed to predict > 0:
+
+    conf_level_cor:  cor / Low - cor / High
+    conf_level_inc:  inc / Low - inc / High
+
 The not-X trials are in the saved events, with pref_cell and conf_cell "not X", so the four
 contrasts and the per-cell summaries still use only the chose-X test trials.
 
@@ -69,6 +83,7 @@ from scripts.pseudo_decoding.belief_partitions.decode_update_axes import (
     pair_splits, args_base_path, add_split_args, PRE_STIM_BINS, DEFAULT_TEST_FRAC,
 )
 import scripts.pseudo_decoding.belief_partitions.mean_diff_update_projections as md
+import utils.stats_utils as stats_utils
 
 MODE = "decoder_updates"
 # the old no-cond decoders, trained on every trial
@@ -81,6 +96,13 @@ SIG_UNIT_LEVEL = "{mode}_99th_no_cond_window_filter_drift"
 # at 0.1 the largest inc/High X (session, feature, split) mean was still 7.4, against 3.3 at 0.25
 DEFAULT_MIN_STD = 0.25
 REGION_LEVEL = "structure_level2_cleaned"
+# conf's all-choice conditions by prior confidence, as (outcome, Low or High)
+CONF_LEVEL_CONDITIONS = {f"{o} / {c}": (o, c) for o in ["cor", "inc"] for c in ["Low", "High"]}
+# contrasts of CONF_LEVEL_CONDITIONS as (condition summed with +, condition summed with -)
+CONF_LEVEL_CONTRASTS = {
+    "conf_level_cor": ("cor / Low", "cor / High"),
+    "conf_level_inc": ("inc / Low", "inc / High"),
+}
 
 
 def decoder_args(args, mode, feat):
@@ -100,9 +122,10 @@ def decoder_args(args, mode, feat):
 
 def split_weights(d_args, mode, feat):
     """
-    One split's axis per row: DataFrame of split, PseudoUnitID, TimeIdx, weightsdiff, std. The same
-    quantities and TimeIdx convention as pref_conf_projection_updates.load_pref_vector, kept per
-    split instead of averaged.
+    One split's axis per row: DataFrame of split, PseudoUnitID, TimeIdx, weightsdiff, std, mean. The
+    same quantities and TimeIdx convention as pref_conf_projection_updates.load_pref_vector, kept per
+    split instead of averaged. mean is the BatchNorm running mean, unused here; the update changes
+    cancel it, but block_position_projections.py centers single trials on it.
     """
     high_idx = MODE_TO_CLASSES[mode].index(MODE_TO_DIRECTION_LABELS[mode]["high"])
     low_idx = MODE_TO_CLASSES[mode].index(MODE_TO_DIRECTION_LABELS[mode]["low"])
@@ -118,6 +141,7 @@ def split_weights(d_args, mode, feat):
             "split": int(row.run), "PseudoUnitID": units,
             "TimeIdx": int(round((row.Time - 0.1) * 10)),
             "weightsdiff": coef[high_idx, :] - coef[low_idx, :], "std": std,
+            "mean": row.models.model.norm.running_mean.detach().cpu().numpy(),
         }))
     return pd.concat(res, ignore_index=True)
 
@@ -236,6 +260,61 @@ def process_session(sess_name, feats, args, axes, tables):
     return events_res, axes_res
 
 
+def conf_level_summaries(events, axes, num_flips, seed, unit_cols, normalize, session_flips):
+    """
+    The rows of md.condition_summaries, on the conf axis, for CONF_LEVEL_CONDITIONS: every event of
+    the outcome, chose X or not, whose trial k partition is Low, or High X or High Not X for High.
+    """
+    unit_cols = list(unit_cols)
+    norm_cols = [c for c in unit_cols if c != "session"]
+    events = md.normalize_projections(events, axes, norm_cols, normalize, ["conf"])
+    level = np.where(events.partition == "Low", "Low", "High")
+    # its own generator, as md.condition_summaries has, so those rows' p-values don't change
+    rng = np.random.default_rng(seed)
+    res = []
+    for name, (outcome, conf) in CONF_LEVEL_CONDITIONS.items():
+        mask = (events.outcome == outcome) & (level == conf) & events.proj_conf.notna()
+        vals = events[mask].groupby(unit_cols).proj_conf_n.mean()
+        res.append({
+            "axis": "conf", "condition": name, "mean": vals.mean(), "se": vals.std(ddof=1) / np.sqrt(len(vals)),
+            "n_units": len(vals), "n_events": int(mask.sum()),
+            "p_vs_0": md.p_vs_0(vals, unit_cols, num_flips, rng, session_flips),
+        })
+    return pd.DataFrame(res)
+
+
+def conf_level_unit_means(events, axes, unit_cols, normalize):
+    """
+    Per unit (rows, indexed by unit_cols), the mean conf projection of each CONF_LEVEL_CONDITIONS
+    condition (columns), over every event of it, chose X or not.
+    """
+    norm_cols = [c for c in unit_cols if c != "session"]
+    events = md.normalize_projections(events, axes, norm_cols, normalize, ["conf"])
+    events = events[events.proj_conf.notna()].assign(
+        condition=lambda d: d.outcome + " / " + np.where(d.partition == "Low", "Low", "High"))
+    return events.groupby(unit_cols + ["condition"]).proj_conf_n.mean().unstack("condition")
+
+
+def conf_level_contrasts(events, axes, num_flips, seed, unit_cols, normalize, session_flips):
+    """
+    One-sided sign-flip tests of CONF_LEVEL_CONTRASTS, flipping per unit (per session with
+    session_flips), as rows of md.compute_stats's stats.
+    """
+    unit_cols = list(unit_cols)
+    means = conf_level_unit_means(events, axes, unit_cols, normalize)
+    # its own generator, so the rows of md.compute_stats keep their p-values
+    rng = np.random.default_rng(seed)
+    res = []
+    for name, (plus, minus) in CONF_LEVEL_CONTRASTS.items():
+        d = (means[plus] - means[minus]).dropna()
+        if session_flips:
+            d = md.average_within_session(d, unit_cols)
+        D, p = stats_utils.sign_flip_test(d.to_numpy(), num_flips, rng)
+        res.append({"contrast": name, "axis": "conf", "plus": plus, "minus": minus,
+                    "D": D, "mean_d": d.mean(), "n_units": len(d), "p": p})
+    return pd.DataFrame(res)
+
+
 def run(args):
     """
     The whole analysis for one population: all units, or with args.regions one region's.
@@ -266,6 +345,15 @@ def run(args):
                                         unit_cols=("session", "feat", "split"), normalize=args.normalize_axes,
                                         session_flips=args.session_flips,
                                         include_all_choice=args.split_method == "chunk")
+    if args.split_method == "chunk":
+        conditions = pd.concat([conditions, conf_level_summaries(
+            events, axes_df, args.num_flips, args.train_test_seed, unit_cols=("session", "feat", "split"),
+            normalize=args.normalize_axes, session_flips=args.session_flips,
+        )], ignore_index=True)
+        stats = pd.concat([stats, conf_level_contrasts(
+            events, axes_df, args.num_flips, args.train_test_seed, unit_cols=("session", "feat", "split"),
+            normalize=args.normalize_axes, session_flips=args.session_flips,
+        )], ignore_index=True)
 
     out_args = copy.deepcopy(args)
     out_args.subject = "both"
